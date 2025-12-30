@@ -8,6 +8,7 @@ Provides WebP maps, GeoJSON isolines, byte arrays for WebGL, and metadata endpoi
 # IMPORTS AND DEPENDENCIES
 # =========================================
 
+from typing import Union, List, Dict, Any, Optional, Tuple
 from fastapi import HTTPException
 import shapely
 from scipy.ndimage import zoom
@@ -60,7 +61,7 @@ os.makedirs("static/grib", exist_ok=True)
 # =========================================
 
 
-def clean_old_cache(param: str, cache_dir: str = "static", max_age_hours: int = 24):
+def clean_old_cache(param: str, cache_dir: str = "static", max_age_hours: int = 24) -> None:
     """
     Remove cached files older than max_age_hours for a given parameter.
 
@@ -144,14 +145,19 @@ def download_grib(param: str, use_cache: bool = True, time_param: str = None) ->
     
     print(f"[GRIB] Requested: time={time_param}, cycle={cycle_str} {cycle_hour:02d}h, step={step}h")
     
-    # Check cache first
-    if os.path.exists(cache_path) and use_cache:
-        print(f"[GRIB] Using cached file: {cache_path}")
-        ds = xr.open_dataset(cache_path, engine="cfgrib")
-        data = ds[param] if param in ds else ds[list(ds.data_vars)[0]]
-        if "time" not in data.dims:
-            data = data.expand_dims("time")
-        return data.isel(time=0)
+    # Check cache first (optimized)
+    if use_cache and os.path.exists(cache_path):
+        try:
+            print(f"[GRIB] Using cached file: {cache_path}")
+            ds = xr.open_dataset(cache_path, engine="cfgrib", chunks={'latitude': 100, 'longitude': 100})
+            data = ds[param] if param in ds else ds[list(ds.data_vars)[0]]
+            if "time" in data.dims:
+                data = data.isel(time=0)
+            return data
+        except Exception as e:
+            print(f"[GRIB] Cache read error, re-downloading: {str(e)}")
+            if os.path.exists(cache_path):
+                os.remove(cache_path)
     
     # Build list of cycles to try (current and previous cycles)
     cycles_to_try = []
@@ -189,14 +195,19 @@ def download_grib(param: str, use_cache: bool = True, time_param: str = None) ->
             f"{param}_{try_cycle.strftime('%Y%m%d')}{try_hour:02d}_{try_step}.grib2"
         )
         
-        # Check if this cycle is already cached
+        # Check if this cycle is already cached (optimized)
         if os.path.exists(try_cache_path):
-            print(f"[GRIB] Found cached alternative: cycle={try_cycle.strftime('%Y%m%d %H')}h, step={try_step}h")
-            ds = xr.open_dataset(try_cache_path, engine="cfgrib")
-            data = ds[param] if param in ds else ds[list(ds.data_vars)[0]]
-            if "time" not in data.dims:
-                data = data.expand_dims("time")
-            return data.isel(time=0)
+            try:
+                print(f"[GRIB] Found cached alternative: cycle={try_cycle.strftime('%Y%m%d %H')}h, step={try_step}h")
+                ds = xr.open_dataset(try_cache_path, engine="cfgrib", chunks={'latitude': 100, 'longitude': 100})
+                data = ds[param] if param in ds else ds[list(ds.data_vars)[0]]
+                if "time" in data.dims:
+                    data = data.isel(time=0)
+                return data
+            except Exception as e:
+                print(f"[GRIB] Cache read error: {str(e)}")
+                if os.path.exists(try_cache_path):
+                    os.remove(try_cache_path)
         
         # Try to download
         try:
@@ -219,11 +230,11 @@ def download_grib(param: str, use_cache: bool = True, time_param: str = None) ->
             
             print(f"[GRIB] Success! Downloaded: cycle={try_cycle.strftime('%Y%m%d %H')}h, step={try_step}h")
             
-            ds = xr.open_dataset(try_cache_path, engine="cfgrib")
+            ds = xr.open_dataset(try_cache_path, engine="cfgrib", chunks={'latitude': 100, 'longitude': 100})
             data = ds[param] if param in ds else ds[list(ds.data_vars)[0]]
-            if "time" not in data.dims:
-                data = data.expand_dims("time")
-            return data.isel(time=0)
+            if "time" in data.dims:
+                data = data.isel(time=0)
+            return data
             
         except Exception as e:
             import requests
@@ -246,9 +257,9 @@ def download_grib(param: str, use_cache: bool = True, time_param: str = None) ->
 # IMAGE PROCESSING AND VISUALIZATION
 # =========================================
 
-def apply_palette_to_data_vectorized(data_array: np.ndarray, palette: list) -> np.ndarray:
+def apply_palette_to_data_vectorized(data_array: np.ndarray, palette: List[List[Union[int, float, List[int]]]]) -> np.ndarray:
     """
-    Apply color palette to data array using vectorized interpolation.
+    Apply color palette to data array using optimized vectorized interpolation.
 
     Args:
         data_array: 2D numpy array with data values
@@ -260,37 +271,45 @@ def apply_palette_to_data_vectorized(data_array: np.ndarray, palette: list) -> n
     # Sort palette by value and extract levels and colors
     sorted_palette = sorted(palette, key=lambda x: x[0])
     levels, colors = zip(*sorted_palette)
-    levels = np.array(levels)
-    colors = np.array(colors)[:, :3]  # RGB only
+    levels = np.array(levels, dtype=np.float32)
+    colors = np.array(colors, dtype=np.float32)[:, :3]  # RGB only
 
-    # Create RGB output array
-    rgb_array = np.zeros((*data_array.shape, 3), dtype=np.uint8)
+    # Handle NaN values early
+    nan_mask = np.isnan(data_array)
+    data_clean = np.where(nan_mask, 0, data_array)
 
-    # Clip data to palette range
-    data_clipped = np.clip(data_array, levels[0], levels[-1])
+    # Clip data to palette range for better performance
+    data_min, data_max = levels[0], levels[-1]
+    data_clipped = np.clip(data_clean, data_min, data_max)
 
-    # Find color index for each data point
-    idx = np.searchsorted(levels, data_clipped) - 1
-    idx[idx < 0] = 0
+    # Find color index for each data point (optimized)
+    idx = np.searchsorted(levels, data_clipped, side='right') - 1
+    idx = np.clip(idx, 0, len(levels) - 2)
 
-    # Get color boundaries for interpolation
+    # Get color boundaries for interpolation (vectorized)
     v1 = levels[idx]
     v2 = levels[idx + 1]
     c1 = colors[idx]
     c2 = colors[idx + 1]
 
-    # Linear interpolation between colors
-    ratio = np.expand_dims((data_clipped - v1) / (v2 - v1 + 1e-8), axis=-1)
+    # Linear interpolation between colors (optimized)
+    diff = v2 - v1
+    diff = np.where(diff < 1e-8, 1.0, diff)  # Avoid division by zero
+    ratio = (data_clipped - v1) / diff
+    ratio = np.expand_dims(ratio, axis=-1)
+    
+    # Interpolate colors
     rgb_array = (c1 + ratio * (c2 - c1)).astype(np.uint8)
 
     # Set NaN values to gray
-    rgb_array[np.isnan(data_array)] = [128, 128, 128]
+    rgb_array[nan_mask] = [128, 128, 128]
 
     return rgb_array
 
 
-def generate_isolines_geojson(array: np.ndarray, lat_coords=None, lon_coords=None,
-                              interval=2.0, ndigits=3, unit='hPa') -> dict:
+def generate_isolines_geojson(array: np.ndarray, lat_coords: Optional[np.ndarray] = None, 
+                              lon_coords: Optional[np.ndarray] = None,
+                              interval: float = 2.0, ndigits: int = 3, unit: str = 'hPa') -> Dict[str, Any]:
     """
     Generate GeoJSON isolines from 2D data array.
 
@@ -309,22 +328,23 @@ def generate_isolines_geojson(array: np.ndarray, lat_coords=None, lon_coords=Non
     if interval <= 0:
         raise ValueError("Interval must be positive.")
 
-    # Check for valid data
-    valid_data = array[~np.isnan(array)]
+    # Check for valid data (optimized)
+    valid_mask = ~np.isnan(array)
+    valid_data = array[valid_mask]
     if len(valid_data) == 0:
         return {"type": "FeatureCollection", "features": []}
 
-    # Skip if all data is uniform
-    if np.all(valid_data == valid_data[0]):
+    # Skip if all data is uniform (optimized check)
+    data_min, data_max = np.min(valid_data), np.max(valid_data)
+    if abs(data_max - data_min) < 1e-6:
         return {"type": "FeatureCollection", "features": []}
 
-    # Apply Gaussian smoothing for better contours
-    sigma = [3.0, 3.0]
-    array = ndimage.gaussian_filter(array, sigma, mode='constant', cval=np.nan)
+    # Apply Gaussian smoothing for better contours (only if needed)
+    if array.size > 10000:  # Only smooth large arrays
+        sigma = [2.0, 2.0]  # Reduced sigma for better performance
+        array = ndimage.gaussian_filter(array, sigma, mode='constant', cval=np.nan)
 
-    # Calculate contour levels
-    data_min, data_max = np.floor(
-        np.min(valid_data)), np.ceil(np.max(valid_data))
+    # Calculate contour levels (optimized)
     levels = np.arange(
         np.floor(data_min / interval) * interval,
         np.ceil(data_max / interval) * interval + interval,
@@ -396,7 +416,7 @@ def generate_isolines_geojson(array: np.ndarray, lat_coords=None, lon_coords=Non
         return {"type": "FeatureCollection", "features": []}
 
 
-def create_line_feature(line_geom, level_value):
+def create_line_feature(line_geom: LineString, level_value: Optional[float]) -> Dict[str, Any]:
     """Create GeoJSON feature from LineString geometry."""
     return {
         "type": "Feature",
@@ -410,7 +430,7 @@ def create_line_feature(line_geom, level_value):
     }
 
 
-def create_byte_webp(u_data: np.ndarray, v_data: np.ndarray, output_size=(512, 512)) -> Image.Image:
+def create_byte_webp(u_data: np.ndarray, v_data: np.ndarray, output_size: Tuple[int, int] = (512, 512)) -> Image.Image:
     """
     Create byte WebP image from U/V wind components for WebGL particle systems.
     R channel = U component (scaled and offset)
@@ -425,36 +445,41 @@ def create_byte_webp(u_data: np.ndarray, v_data: np.ndarray, output_size=(512, 5
     Returns:
         PIL Image with encoded wind data
     """
-    # Resize data to target dimensions
-    original_shape = u_data.shape
-    zoom_factors = (output_size[1] / original_shape[0],
-                    output_size[0] / original_shape[1])
+    # Handle NaN values early
+    u_clean = np.nan_to_num(u_data, nan=0.0)
+    v_clean = np.nan_to_num(v_data, nan=0.0)
+    
+    # Resize data to target dimensions (only if needed)
+    if u_clean.shape != output_size[::-1]:  # PIL uses (width, height), numpy uses (height, width)
+        zoom_factors = (output_size[1] / u_clean.shape[0],
+                        output_size[0] / u_clean.shape[1])
+        u_resized = zoom(u_clean, zoom_factors, order=1)
+        v_resized = zoom(v_clean, zoom_factors, order=1)
+    else:
+        u_resized = u_clean
+        v_resized = v_clean
 
-    u_resized = zoom(u_data, zoom_factors, order=1)
-    v_resized = zoom(v_data, zoom_factors, order=1)
+    # Calculate wind speed magnitude (vectorized)
+    speed = np.hypot(u_resized, v_resized)
 
-    # Calculate wind speed magnitude
-    speed = np.sqrt(u_resized**2 + v_resized**2)
-
-    # Calculate dynamic range from actual data
-    u_min, u_max = np.min(u_resized), np.max(u_resized)
-    v_min, v_max = np.min(v_resized), np.max(v_resized)
-    range_max = max(abs(u_min), abs(u_max), abs(v_min), abs(v_max))
+    # Calculate dynamic range from actual data (optimized)
+    u_abs_max = np.max(np.abs(u_resized))
+    v_abs_max = np.max(np.abs(v_resized))
+    range_max = max(u_abs_max, v_abs_max, 1e-6)  # Avoid division by zero
 
     # Normalize U/V components to 0-255 range using dynamic range
-    u_normalized = np.clip((u_resized + range_max) /
-                           (2 * range_max) * 255, 0, 255).astype(np.uint8)
-    v_normalized = np.clip((v_resized + range_max) /
-                           (2 * range_max) * 255, 0, 255).astype(np.uint8)
+    u_normalized = np.clip((u_resized + range_max) / (2 * range_max) * 255, 0, 255).astype(np.uint8)
+    v_normalized = np.clip((v_resized + range_max) / (2 * range_max) * 255, 0, 255).astype(np.uint8)
 
     # Normalize speed to 0-255 using dynamic max speed
     speed_max = np.max(speed)
-    speed_normalized = np.clip(
-        speed / speed_max * 255, 0, 255).astype(np.uint8)
+    if speed_max > 1e-6:
+        speed_normalized = np.clip(speed / speed_max * 255, 0, 255).astype(np.uint8)
+    else:
+        speed_normalized = np.zeros_like(speed, dtype=np.uint8)
 
     # Stack into RGB array
-    byte_array = np.stack(
-        [u_normalized, v_normalized, speed_normalized], axis=-1)
+    byte_array = np.stack([u_normalized, v_normalized, speed_normalized], axis=-1)
 
     return Image.fromarray(byte_array, mode='RGB')
 
@@ -531,7 +556,13 @@ def create_webp_endpoint(param, palette):
 
             # Download data
             data = download_grib(param, cache, time_param)
-            array = np.nan_to_num(data.values, nan=np.nanmean(data.values))
+            values = data.values
+            # Optimize NaN handling
+            if np.any(np.isnan(values)):
+                nan_mean = np.nanmean(values)
+                array = np.nan_to_num(values, nan=nan_mean)
+            else:
+                array = values
 
             # Se for precipitação, converte para mm e aplica log
             rgb_array = apply_palette_to_data_vectorized(array, palette)
@@ -630,7 +661,7 @@ def create_isolines_endpoint(param: str):
     return endpoint
 
 
-def create_byte_endpoint(params: list):
+def create_byte_endpoint(params: Union[str, List[str]]):
     """
     Factory function to create byte array WebP endpoint for WebGL.
     Suporta vetorial (U/V) e escalar (1 parâmetro).
@@ -659,7 +690,13 @@ def create_byte_endpoint(params: list):
             if os.path.exists(byte_array_path) and cache:
                 return FileResponse(byte_array_path, media_type="image/webp")
             data = download_grib(params, cache, time_param)
-            array = np.nan_to_num(data.values, nan=np.nanmean(data.values))
+            values_raw = data.values
+            # Optimize NaN handling
+            if np.any(np.isnan(values_raw)):
+                nan_mean = np.nanmean(values_raw)
+                array = np.nan_to_num(values_raw, nan=nan_mean)
+            else:
+                array = values_raw
             # Se for precipitação, converte para mm e aplica log
             if params == "tp":
                 array_mm = array * 1000.0
@@ -743,7 +780,13 @@ def create_info_endpoint(param: str, units: str):
         # Handle scalar data
         else:
             data = download_grib(param, cache, time_param)
-            values = np.nan_to_num(data.values, nan=np.nanmean(data.values))
+            values_raw = data.values
+            # Optimize NaN handling
+            if np.any(np.isnan(values_raw)):
+                nan_mean = np.nanmean(values_raw)
+                values = np.nan_to_num(values_raw, nan=nan_mean)
+            else:
+                values = values_raw
 
             lat_coords = data.coords.get('latitude', data.coords.get('lat'))
             lon_coords = data.coords.get('longitude', data.coords.get('lon'))
